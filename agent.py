@@ -10,9 +10,11 @@ from livekit.plugins import deepgram, openai, elevenlabs
 load_dotenv()
 
 logger = logging.getLogger("confidence-agent")
-logger.setLevel(logging.INFO)
 
-CONFIDENCE_THRESHOLD = 0.6
+# Confidence bands (spec: high > 0.8 → respond normally, low < 0.6 → ask to repeat).
+# Overridable via env so behavior is easy to tune/demo without a code change.
+HIGH_CONFIDENCE = float(os.getenv("STT_HIGH_CONFIDENCE", "0.8"))
+LOW_CONFIDENCE = float(os.getenv("STT_LOW_CONFIDENCE", "0.6"))
 
 
 class ConfidenceAwareAgent(Agent):
@@ -34,26 +36,28 @@ class ConfidenceAwareAgent(Agent):
         confidence = new_message.transcript_confidence or 0.0
         text = new_message.text_content or ""
 
-        logger.info(f"User said: '{text}' | STT confidence: {confidence:.2f}")
+        logger.info("User said: '%s' | STT confidence: %.2f", text, confidence)
 
-        if confidence < CONFIDENCE_THRESHOLD:
+        if confidence < LOW_CONFIDENCE:
             turn_ctx.add_message(
                 role="system",
                 content=(
-                    f"[STT CONFIDENCE WARNING] The user's speech was transcribed "
-                    f"with LOW confidence ({confidence:.2f}). The transcript may be "
-                    f"inaccurate. Please ask the user to repeat or clarify."
+                    f'[STT CONFIDENCE WARNING] The user\'s speech was transcribed as '
+                    f'"{text}" with LOW confidence ({confidence:.2f}). The transcript '
+                    f"may be inaccurate — ask the user to repeat or clarify."
                 ),
             )
-            logger.warning(f"Low confidence ({confidence:.2f}) — asking to clarify")
-        else:
+            logger.warning("Low confidence (%.2f) — asking to clarify", confidence)
+        elif confidence < HIGH_CONFIDENCE:
             turn_ctx.add_message(
                 role="system",
                 content=(
-                    f"[STT INFO] User input confidence: {confidence:.2f} (high). "
-                    f"Respond normally."
+                    f'[STT CONFIDENCE NOTICE] The transcript "{text}" has MEDIUM '
+                    f"confidence ({confidence:.2f}). Respond, but briefly confirm you "
+                    f"understood correctly before acting on it."
                 ),
             )
+            logger.info("Medium confidence (%.2f) — soft-confirming", confidence)
 
 
 async def entrypoint(ctx: agents.JobContext):
@@ -64,7 +68,9 @@ async def entrypoint(ctx: agents.JobContext):
         llm=openai.LLM(
             model="llama-3.3-70b-versatile",
             base_url="https://api.groq.com/openai/v1",
-            api_key=os.environ.get("GROQ_API_KEY"),
+            # Fail fast with a clear KeyError naming the missing var instead of a
+            # confusing auth error deep inside the SDK.
+            api_key=os.environ["GROQ_API_KEY"],
         ),
         tts=elevenlabs.TTS(
             voice_id="JBFqnCBsd6RMkjVDRZzb",

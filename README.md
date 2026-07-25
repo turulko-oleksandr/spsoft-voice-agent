@@ -49,21 +49,29 @@ Confidence flows through the LiveKit Agents pipeline in the following steps:
 
 4. The averaged value is stored in the `ChatMessage.transcript_confidence` field.
 
-5. The **`on_user_turn_completed(turn_ctx, new_message)`** hook fires -- this is the key integration point. The agent reads `new_message.transcript_confidence` and injects a system message into `turn_ctx` before the LLM generates a response:
+5. The **`on_user_turn_completed(turn_ctx, new_message)`** hook fires -- this is the key integration point. The agent reads `new_message.transcript_confidence` and, when confidence is below the high band, injects a system message into `turn_ctx` before the LLM generates a response:
 
    ```python
    async def on_user_turn_completed(self, turn_ctx, new_message):
+       # No/zero confidence from STT -> treat as low and ask to clarify (safe default).
        confidence = new_message.transcript_confidence or 0.0
 
-       if confidence < 0.6:
+       if confidence < LOW_CONFIDENCE:      # < 0.6
            turn_ctx.add_message(
                role="system",
-               content=f"[STT CONFIDENCE WARNING] Low confidence ({confidence:.2f}). "
-                       f"Ask the user to repeat.",
+               content=f'[STT CONFIDENCE WARNING] "{text}" transcribed with LOW '
+                       f"confidence ({confidence:.2f}). Ask the user to repeat.",
            )
+       elif confidence < HIGH_CONFIDENCE:   # 0.6 – 0.8
+           turn_ctx.add_message(
+               role="system",
+               content=f'[STT CONFIDENCE NOTICE] "{text}" has MEDIUM confidence '
+                       f"({confidence:.2f}). Respond, but briefly confirm first.",
+           )
+       # High confidence (>= 0.8): respond normally, nothing added to the context.
    ```
 
-6. The LLM sees this system message in the chat context and adjusts its response accordingly -- either answering normally or asking the user to clarify.
+6. The LLM sees this system message in the chat context and adjusts its response accordingly. On high-confidence turns nothing is injected, so the context stays clean and the agent simply answers.
 
 ## Prerequisites
 
@@ -193,15 +201,40 @@ Agent log output:
 INFO  confidence-agent  User said: 'I need help with my order' | STT confidence: 0.94
 ```
 
-System message injected into LLM context:
-```
-[STT INFO] User input confidence: 0.94 (high). Respond normally.
-```
+No system message is injected -- on high-confidence turns the context stays clean and
+the agent responds directly.
 
 Agent response:
 ```
 "Of course! I'd be happy to help you with your order. Could you tell me your order
 number or describe the issue you're experiencing?"
+```
+
+### Medium-confidence transcription (0.6 <= confidence < 0.8)
+
+The user is understandable but the transcript is uncertain:
+
+```
+User said: "I need help with my order"
+STT confidence: 0.72
+```
+
+Agent log output:
+```
+INFO  confidence-agent  Medium confidence (0.72) -- soft-confirming
+```
+
+System message injected into LLM context:
+```
+[STT CONFIDENCE NOTICE] The transcript "I need help with my order" has MEDIUM
+confidence (0.72). Respond, but briefly confirm you understood correctly before
+acting on it.
+```
+
+Agent response:
+```
+"Sure -- just to confirm, you'd like help with your order, correct? If so, tell me
+the order number or what's going wrong."
 ```
 
 ### Low-confidence transcription (confidence < 0.6)
@@ -244,18 +277,22 @@ spsoft/
 
 ## Key Implementation Details
 
-### Confidence threshold
+### Confidence bands
 
-Defined as a constant in `agent.py`:
+Two thresholds split confidence into three bands (matching the spec's `> 0.8` /
+`< 0.6` examples). They are defined in `agent.py` and overridable via environment
+variables, so behavior can be tuned or demoed without a code change:
 
 ```python
-CONFIDENCE_THRESHOLD = 0.6
+HIGH_CONFIDENCE = float(os.getenv("STT_HIGH_CONFIDENCE", "0.8"))
+LOW_CONFIDENCE  = float(os.getenv("STT_LOW_CONFIDENCE", "0.6"))
 ```
 
 | Confidence | Behavior |
 |-----------|----------|
-| >= 0.6 | Agent responds normally to the user's request |
-| < 0.6 | Agent asks the user to repeat or clarify |
+| >= 0.8 (high) | Agent responds normally; nothing injected into the context |
+| 0.6 – 0.8 (medium) | Agent responds but briefly confirms it understood correctly |
+| < 0.6 (low) | Agent asks the user to repeat or clarify |
 
 ### The `on_user_turn_completed` hook
 
@@ -269,7 +306,7 @@ Groq provides an OpenAI-compatible API, so it is integrated via the `livekit-plu
 llm=openai.LLM(
     model="llama-3.3-70b-versatile",
     base_url="https://api.groq.com/openai/v1",
-    api_key=os.environ.get("GROQ_API_KEY"),
+    api_key=os.environ["GROQ_API_KEY"],  # fail fast if the key is missing
 )
 ```
 
